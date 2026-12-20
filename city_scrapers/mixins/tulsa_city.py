@@ -1,5 +1,8 @@
+import io
 import re
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import scrapy
 from city_scrapers_core.constants import (
@@ -11,7 +14,63 @@ from city_scrapers_core.constants import (
 )
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import CityScrapersSpider
-from scrapy import FormRequest
+from pypdf import PdfReader
+from scrapy import FormRequest, signals
+from twisted.python.failure import Failure
+
+# e.g. "January&nbsp; 5,&nbsp;2027 - 12:00&nbsp;PM"
+GRANICUS_DATE_RE = re.compile(
+    r"([A-Z][a-z]+)\s+(\d{1,2}),\s*(\d{4})\s*-\s*(\d{1,2}:\d{2})\s*([AP]M)", re.I
+)
+VISIBLE_TEXT_XPATH = (
+    ".//text()[not(ancestor::*[contains(concat(' ', normalize-space(@class), ' '),"
+    " ' visuallyHidden ')])]"
+)
+
+
+# Times outside this range are AM/PM typos, e.g. "10:30PM" for 10:30 AM
+EARLIEST_MEETING_TIME = time(7, 0)
+LATEST_MEETING_TIME = time(20, 0)
+
+
+AGENDAS_URL = "https://www.cityoftulsa.org/government/meeting-agendas/"
+
+CITY_HALL_LOCATION = {
+    "name": "City Hall at One Technology Center",
+    "address": "175 E 2nd St, Tulsa, OK 74103",
+}
+TBD_LOCATION = {"name": "TBD", "address": ""}
+
+# The status check reads the description: these must not contain "cancel"
+LOCATION_NOTES = {
+    "City Hall at One Technology Center": (
+        "Meetings are usually held at City Hall, but the room changes from "
+        "meeting to meeting and some meetings are held elsewhere. Check the "
+        "meeting agenda, linked here once posted or listed at "
+        f"{AGENDAS_URL}, for the room and address."
+    ),
+    "TBD": (
+        "The meeting place changes from meeting to meeting. Check the meeting "
+        "agenda, linked here once posted or listed at "
+        f"{AGENDAS_URL}, for the location."
+    ),
+}
+
+
+AGENDA_HEADING_RE = re.compile(r"notice.*agenda|agenda.*notice", re.I)
+STREET_LINE_RE = re.compile(r"^\d{2,5}\s+[A-Za-z]")
+DATE_OR_TIME_RE = re.compile(
+    r"\b\d{1,2}(?::\d{2})?\s*(?:a\.?m|p\.?m)\b|\b(?:19|20)\d{2}\b", re.I
+)
+NO_VENUE_RE = re.compile(
+    r"introduction|report, discuss|time\s+item|will hold this meeting|https?://",
+    re.I,
+)
+
+
+class TulsaCitySourceError(Exception):
+    """Raised at close when a source request failed, a source returned nothing
+    usable, or rows could not be parsed."""
 
 
 class TulsaCityMixinMeta(type):
@@ -74,6 +133,23 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
         self.agency_keywords = (
             set(self.agency.replace("-", " ").lower().split()) - self.STOP_WORDS
         )
+        self._failed_requests = 0
+        self._api_rows_parsed = 0
+        self._api_parse_failed = False
+        self._upcoming_table_found = None
+        self._upcoming_rows_parsed = 0
+        self._row_errors = 0
+        self._meetings_parsed = 0
+
+    @classmethod
+    def from_crawler(cls, crawler, *args, **kwargs):
+        spider = super().from_crawler(crawler, *args, **kwargs)
+        crawler.signals.connect(spider._on_spider_closed, signal=signals.spider_closed)
+        return spider
+
+    def _now(self):
+        """Current time in the spider's timezone, naive like the parsed starts."""
+        return datetime.now(ZoneInfo(self.timezone)).replace(tzinfo=None)
 
     def _is_agency_match(self, title):
         """
@@ -110,6 +186,11 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
     agency = None
     board_id = None
     location = None
+    # Optional: read the venue from agenda PDFs of meetings up to this many days old
+    agenda_location_days = None
+
+    # Optional: location for meetings whose type isn't "Regular"
+    non_regular_location = None
     time_notes = None
 
     # Optional - most boards use "0" for main committee
@@ -134,6 +215,7 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
                 "subCommitteeID": str(self.sub_committee_id),
             },
             callback=self.parse_upcoming,
+            errback=self._handle_error,
             meta={"api_data": None},
         )
 
@@ -143,21 +225,205 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
         yield scrapy.Request(
             self.upcoming_url,
             callback=self.parse,
+            errback=self._handle_upcoming_error,
             meta={"api_data": api_data},
         )
 
-    def parse(self, response):
-        city_api_meetings = response.meta.get("api_data", [])
-        granicus_meetings = self._get_upcoming_meetings(response)
+    def _handle_upcoming_error(self, failure):
+        """Granicus only adds upcoming meetings, so when it fails the city API
+        meetings are still published. The failure is reported at close."""
+        self._handle_error(failure)
+        yield from self._parse_meetings(failure.request.meta.get("api_data") or [], [])
 
+    def _handle_error(self, failure):
+        """A failed request means missing meetings. It is counted and reported
+        once when the spider closes."""
+        self._failed_requests += 1
+        self.logger.warning("Request failed: %r", failure.value)
+
+    def _on_spider_closed(self, spider, reason):
+        """Report one error per run if a source failed or returned nothing
+        usable, so a broken run doesn't finish as a quiet success."""
+        problems = []
+        if self._failed_requests:
+            problems.append(f"{self._failed_requests} failed request(s)")
+        if self._api_parse_failed:
+            problems.append("meeting agendas API response could not be parsed")
+        if self._row_errors:
+            problems.append(f"{self._row_errors} row(s) could not be parsed")
+        if reason == "finished":
+            if self._api_rows_parsed == 0:
+                problems.append("0 meeting agendas API rows parsed")
+            if self._upcoming_table_found is False:
+                problems.append("Granicus upcoming meetings table not found")
+        if not problems:
+            return
+        self._report_error(
+            TulsaCitySourceError(
+                f"{self.name} ({self.agency}): {'; '.join(problems)} "
+                f"(finish_reason={reason}, meetings={self._meetings_parsed})"
+            )
+        )
+
+    def _report_error(self, exc):
+        """Report an error outside a callback the way Scrapy reports callback
+        errors: ERROR log, spider_exceptions stat, and the spider_error signal
+        that scrapy_sentry_errors forwards to Sentry."""
+        self.logger.error(str(exc))
+        self.crawler.stats.inc_value(
+            f"spider_exceptions/{exc.__class__.__name__}", spider=self
+        )
+        self.crawler.signals.send_catch_log(
+            signal=signals.spider_error,
+            failure=Failure(exc),
+            response=None,
+            spider=self,
+        )
+
+    def parse(self, response):
+        city_api_meetings = response.meta.get("api_data") or []
+        granicus_meetings = self._get_upcoming_meetings(
+            response, self._api_board_name(city_api_meetings)
+        )
+
+        yield from self._parse_meetings(city_api_meetings, granicus_meetings)
+
+    def _parse_meetings(self, city_api_meetings, granicus_meetings):
         meetings_data = self.filter_duplicates(city_api_meetings, granicus_meetings)
 
         for meeting_data in meetings_data:
-            if "Annual" not in meeting_data.get("Meeting_Type", ""):
+            if "Annual" in (meeting_data.get("Meeting_Type") or ""):
+                continue
+            try:
                 meeting = self._parse_meeting(meeting_data)
+            except Exception:
+                self._row_errors += 1
+                self.logger.exception(f"Failed to parse meeting: {meeting_data}")
+                continue
 
-                if meeting:
-                    yield meeting
+            if not meeting:
+                continue
+            agenda_ids = list(
+                filter(
+                    None,
+                    meeting_data.get("Agenda_IDs") or [meeting_data.get("Agenda_ID")],
+                )
+            )
+            if self._needs_agenda_location(meeting) and agenda_ids:
+                yield self._agenda_location_request(meeting, agenda_ids)
+            else:
+                self._meetings_parsed += 1
+                yield meeting
+
+    def _needs_agenda_location(self, meeting):
+        if not self.agenda_location_days or meeting["status"] == CANCELLED:
+            return False
+        cutoff = self._now() - timedelta(days=self.agenda_location_days)
+        return meeting["start"] >= cutoff
+
+    def _agenda_url(self, agenda_id):
+        return (
+            f"{self.base_url}/apps/COTDisplayDocument/"
+            f"?DocumentType=Agenda&DocumentIdentifiers={agenda_id}"
+        )
+
+    def _agenda_location_request(self, meeting, agenda_ids):
+        """Request the meeting's documents newest first until one names the
+        venue. The meeting is yielded from the callback or the errback."""
+        return scrapy.Request(
+            self._agenda_url(agenda_ids[0]),
+            callback=self._parse_agenda_location,
+            errback=self._handle_agenda_error,
+            cb_kwargs={"meeting": meeting, "agenda_ids": agenda_ids},
+        )
+
+    def _parse_agenda_location(self, response, meeting, agenda_ids):
+        location = None
+        try:
+            location = self._parse_agenda_venue(self._pdf_text(response.body))
+        except Exception as e:
+            self.logger.warning(f"Could not read agenda {response.url}: {e!r}")
+        if location:
+            meeting["location"] = location
+            meeting["description"] = self._parse_description(location)
+        elif len(agenda_ids) > 1:
+            yield self._agenda_location_request(meeting, agenda_ids[1:])
+            return
+        else:
+            self.logger.warning(
+                f"No venue found in the agendas of {meeting['id']}; "
+                f"keeping location {meeting['location']['name']!r}"
+            )
+        self._meetings_parsed += 1
+        yield meeting
+
+    def _handle_agenda_error(self, failure):
+        """A failed agenda download only costs the venue: keep the default
+        location and publish the meeting. Not reported as an error."""
+        meeting = failure.request.cb_kwargs["meeting"]
+        self.logger.warning(
+            f"Agenda request failed for {meeting['id']}: {failure.value!r}; "
+            f"keeping location {meeting['location']['name']!r}"
+        )
+        self._meetings_parsed += 1
+        yield meeting
+
+    def _pdf_text(self, body):
+        """Text of the first two pages of a PDF."""
+        reader = PdfReader(io.BytesIO(body))
+        return "\n".join(page.extract_text() or "" for page in reader.pages[:2])
+
+    def _parse_agenda_venue(self, text):
+        """
+        The venue and address under an agenda heading, e.g.:
+
+            Notice and Agenda of Regular Meeting
+            Tulsa Parks and Recreation Board
+            January 6, 2026, at 9:00 AM
+            Helmerich Center for American Research
+            1400 N Gilcrease Museum Road | Tulsa, Oklahoma 74127
+
+        Returns None when the text has no agenda heading followed by a venue
+        and a street address within a few lines.
+        """
+        lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+        lines = [line for line in lines if line]
+        for i, line in enumerate(lines):
+            if not AGENDA_HEADING_RE.search(line):
+                continue
+            block = lines[i + 1 : i + 8]
+            for j, candidate in enumerate(block):
+                if NO_VENUE_RE.search(candidate):
+                    return None
+                if j == 0 or not STREET_LINE_RE.match(candidate):
+                    continue
+                venue = block[j - 1]
+                if DATE_OR_TIME_RE.search(venue) or re.search(r"board", venue, re.I):
+                    return None
+                return {
+                    "name": venue.strip(" .,"),
+                    "address": self._clean_agenda_address(candidate),
+                }
+        return None
+
+    def _clean_agenda_address(self, address):
+        address = ", ".join(part.strip() for part in address.split("|"))
+        address = re.sub(r"\s+\S*[^\w\s.,#'’-]\S*$", "", address)
+        address = address.strip(" .,")
+        if not re.search(r"tulsa", address, re.I):
+            address += ", Tulsa, OK"
+        return address
+
+    def _api_board_name(self, city_api_meetings):
+        """The board's name as the city API writes it (e.g. "Board of Adjustment
+        (BOA)"), so a meeting found on Granicus gets the same title, and the same
+        id, as when the API lists it later."""
+        names = Counter(
+            (m.get("Board_Name") or "").strip()
+            for m in city_api_meetings
+            if (m.get("Board_Name") or "").strip()
+        )
+        return names.most_common(1)[0][0] if names else self.agency
 
     def filter_duplicates(self, city_api_meetings, granicus_meetings):
         """
@@ -183,26 +449,37 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
 
         return filtered_meetings
 
-    def _get_upcoming_meetings(self, response):
+    def _visible_text(self, node):
+        """Text of a node without screen-reader-only labels, whitespace collapsed."""
+        if node is None:
+            return ""
+        text = " ".join(node.xpath(VISIBLE_TEXT_XPATH).getall())
+        return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+    def _get_upcoming_meetings(self, response, board_name=None):
         upcoming_table = response.css('table.listingTable[summary*="Upcoming"]')
+        self._upcoming_table_found = bool(upcoming_table)
         meeting_rows = upcoming_table.css("tbody tr.listingRow")
+        self._upcoming_rows_parsed += len(meeting_rows)
         upcoming_meetings = []
 
         for row in meeting_rows:
-            title = row.css('td.listItem[headers="Name"]::text').get()
+            title = self._visible_text(row.css('td.listItem[headers="Name"]'))
             if not title:
                 continue
 
             if not self._is_agency_match(title):
                 continue
 
-            meeting_data = self._extract_upcoming_meeting_data(row, title, response)
-            if meeting_data:
+            meeting_data = self._extract_upcoming_meeting_data(
+                row, title, response, board_name
+            )
+            if meeting_data.get("Meeting_Date_Time"):
                 upcoming_meetings.append(meeting_data)
 
         return upcoming_meetings
 
-    def _extract_upcoming_meeting_data(self, row, title, response):
+    def _extract_upcoming_meeting_data(self, row, title, response, board_name=None):
         meeting_data = {}
 
         agenda_link = row.css(
@@ -219,23 +496,27 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
         meeting_data["Meeting_Type"] = (
             "Special" if "special" in title.lower() else "Regular"
         )
-        meeting_data["Board_Name"] = self.agency
+        meeting_data["Board_Name"] = board_name or self.agency
 
         return meeting_data
 
     def _parse_upcoming_meeting_date(self, row):
+        # This can contain either plain text date or "In Progress" with embedded link
+        date_text = self._visible_text(row.css('td.listItem[headers="Date"]'))
+
+        if not date_text or "in progress" in date_text.lower():
+            return None
+
+        match = GRANICUS_DATE_RE.search(date_text)
         try:
-            # This can contain either plain text date or "In Progress" with embedded link  # noqa
-            date_text = (
-                row.css('td.listItem[headers="Date"]').xpath("normalize-space()").get()
+            if not match:
+                raise ValueError("no date found")
+            return datetime.strptime(" ".join(match.groups()), "%B %d %Y %I:%M %p")
+        except ValueError as e:
+            self._row_errors += 1
+            self.logger.error(
+                f"Failed to parse upcoming meeting date {date_text!r}: {e}"
             )
-
-            if not date_text or "In Progress" in date_text:
-                return None
-
-            return datetime.strptime(date_text, "%B %d, %Y - %I:%M %p")
-        except Exception as e:
-            self.logger.exception(f"Failed to parse upcoming meeting date: {e}")
             return None
 
     def _extract_video_link(self, row, response):
@@ -257,47 +538,106 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
 
     def filter_meetings_data(self, response):
         """
-        This function removes repeated instances of the same meeting
-        on the same date and time. Some meetings appear multiple times
-        in the API response, but with updated agenda information. In
-        here, only the last instance of such meeting is kept.
+        Parse the city API response into one entry per meeting. The API has
+        one row per document (notice, agenda, cancellation notice...), so rows
+        are grouped by board, date and time whatever their meeting type. The
+        newest document (highest Agenda_ID) gives the type, and every document
+        is kept as a link.
         """
         try:
             data = response.json()
-            meetings = []
-            for meeting_data in data:
-                date_str = meeting_data.get("Meeting_Date", "").strip()
-                time_str = meeting_data.get("Meeting_Time", "").strip()
-
-                date_time_str = date_str + " " + time_str if time_str else date_str
-
-                if meetings and (
-                    meetings[-1].get("Meeting_Date", "").strip()
-                    + " "
-                    + meetings[-1].get("Meeting_Time", "").strip()
-                    == date_time_str
-                ):
-                    meetings[-1] = meeting_data
-                else:
-                    meetings.append(meeting_data)
-            return meetings
+            if not isinstance(data, list):
+                raise ValueError(f"expected a list, got {type(data).__name__}")
         except Exception as e:
-            self.logger.error(f"Failed to filter meetings data: {e}")
+            self._api_parse_failed = True
+            self.logger.error(f"Failed to parse meeting agendas API response: {e}")
             return []
+
+        self._api_rows_parsed += len(data)
+        data = self._fix_meeting_times(data)
+
+        groups = {}
+        for meeting_data in data:
+            groups.setdefault(self._meeting_key(meeting_data), []).append(meeting_data)
+
+        meetings = []
+        for rows in groups.values():
+            rows = sorted(rows, key=lambda m: m.get("Agenda_ID") or 0, reverse=True)
+            meeting = dict(rows[0])
+            meeting["Agenda_IDs"] = [m["Agenda_ID"] for m in rows if m.get("Agenda_ID")]
+            meetings.append(meeting)
+        return meetings
+
+    def _meeting_key(self, item):
+        return (
+            (item.get("Board_Name") or "").strip(),
+            (item.get("Meeting_Date") or "").strip(),
+            (item.get("Meeting_Time") or "").strip(),
+        )
+
+    def _parse_time(self, time_str):
+        try:
+            return datetime.strptime(time_str.strip(), "%I:%M%p").time()
+        except (AttributeError, ValueError):
+            return None
+
+    def _is_plausible_time(self, t):
+        return EARLIEST_MEETING_TIME <= t <= LATEST_MEETING_TIME
+
+    def _fix_meeting_times(self, data):
+        """
+        Correct AM/PM typos. A row whose time is before 7:00 AM or after 8:00 PM
+        takes the time of the same board's other rows that day when there is one
+        (e.g. an agenda filed at "11:00PM" next to the notice at "6:00PM"), and
+        otherwise has AM and PM swapped (e.g. "8:30PM" for an 8:30 AM meeting).
+        """
+        same_day_times = {}
+        for item in data:
+            t = self._parse_time(item.get("Meeting_Time"))
+            if t and self._is_plausible_time(t):
+                board, date, _ = self._meeting_key(item)
+                same_day_times.setdefault((board, date), set()).add(t)
+
+        fixed = []
+        for item in data:
+            time_str = (item.get("Meeting_Time") or "").strip()
+            t = self._parse_time(time_str)
+            if not t or self._is_plausible_time(t):
+                fixed.append(item)
+                continue
+            board, date, _ = self._meeting_key(item)
+            candidates = same_day_times.get((board, date), set())
+            swapped = t.replace(hour=(t.hour + 12) % 24)
+            if swapped not in candidates and len(candidates) == 1:
+                new_time = next(iter(candidates))
+            else:
+                new_time = swapped
+            new_time_str = new_time.strftime("%I:%M%p").lstrip("0")
+            self.logger.info(
+                f"Corrected meeting time {time_str} to {new_time_str} for "
+                f"{board} on {date} (Agenda_ID {item.get('Agenda_ID')})"
+            )
+            fixed.append({**item, "Meeting_Time": new_time_str})
+        return fixed
 
     def _parse_meeting(self, item):
         title = self._parse_title(item)
         start = self._parse_start(item)
+        location = self._parse_location(item)
+        if start is None:
+            self._row_errors += 1
+            self.logger.error(f"Meeting has no start date: {item}")
+            return None
 
         meeting = Meeting(
             title=title,
-            description="",
+            description=self._parse_description(location),
             classification=self._parse_classification(title),
             start=start,
             end=None,
             all_day=False,
             time_notes=self.time_notes or "",
-            location=self.location,
+            location=location,
             links=self._parse_links(item),
             source=f"{self.base_url}/government/meeting-agendas/",
         )
@@ -308,10 +648,15 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
         return meeting
 
     def _parse_title(self, item):
-        board_name = item.get("Board_Name", "")
-        meeting_type = item.get("Meeting_Type", "")
+        board_name = (item.get("Board_Name") or "").strip()
+        meeting_type = (item.get("Meeting_Type") or "").strip()
 
-        if meeting_type and meeting_type.lower() not in ["regular"]:
+        if meeting_type and meeting_type.lower() not in [
+            "regular",
+            "canceled",
+            "cancelled",
+            "reschedule",
+        ]:
             return f"{board_name} - {meeting_type}"
         return board_name or self.agency
 
@@ -338,6 +683,19 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
 
         return date_obj
 
+    def _parse_location(self, item):
+        meeting_type = (item.get("Meeting_Type") or "").strip().lower()
+        if self.non_regular_location and meeting_type != "regular":
+            return self.non_regular_location
+        return self.location
+
+    def _parse_description(self, location):
+        """A note on where to confirm the meeting place, when the location
+        doesn't give the room or the venue."""
+        if location in (CITY_HALL_LOCATION, TBD_LOCATION):
+            return LOCATION_NOTES[location["name"]]
+        return ""
+
     def _parse_classification(self, title):
         if not title:
             return NOT_CLASSIFIED
@@ -352,16 +710,20 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
         return NOT_CLASSIFIED
 
     def _parse_links(self, item):
+        """The newest document is the "Agenda" link and the meeting's other
+        documents, newest first, are "Attachment 1", "Attachment 2"... The API
+        doesn't say which document is the agenda and which is a notice; the
+        city's own page links them all as agendas."""
         links = []
-        agenda_id = item.get("Agenda_ID")
-        if agenda_id:
+        agenda_ids = item.get("Agenda_IDs") or [item.get("Agenda_ID")]
+        for n, agenda_id in enumerate(filter(None, agenda_ids)):
             links.append(
                 {
                     "href": (
                         f"{self.base_url}/apps/COTDisplayDocument/"
                         f"?DocumentType=Agenda&DocumentIdentifiers={agenda_id}"
                     ),
-                    "title": "Agenda",
+                    "title": f"Attachment {n}" if n else "Agenda",
                 }
             )
 
@@ -384,17 +746,19 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
         return links
 
     def _get_status(self, item, text=""):
-        if not text:
-            return super()._get_status(item)
+        """Status from the meeting type, with the past/upcoming cutoff in the
+        spider's timezone (the core compares against the server's clock).
 
-        text_lower = text.lower()
-
-        # Check for cancellation indicators
-        if any(word in text_lower for word in ["cancel", "reschedule", "postpone"]):
+        A "Reschedule" row is the meeting at its new date and time (e.g. "Tulsa
+        Stadium Trust - Rescheduled Regular Meeting Agenda"), not a cancellation.
+        """
+        text_lower = (text or "").lower()
+        if text_lower.startswith("reschedule"):
+            text = ""
+        if any(word in text_lower for word in ["cancel", "postpone"]):
             return CANCELLED
-        elif "special" in text_lower or "regular" in text_lower:
-            if item.get("start") < datetime.now():
-                return PASSED
-            return TENTATIVE
-
-        return super()._get_status(item)
+        if super()._get_status(item, text=text) == CANCELLED:
+            return CANCELLED
+        if item["start"] < self._now():
+            return PASSED
+        return TENTATIVE

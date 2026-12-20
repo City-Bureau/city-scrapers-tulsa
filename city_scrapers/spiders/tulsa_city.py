@@ -1,12 +1,13 @@
-from city_scrapers.mixins.tulsa_city import TulsaCityMixin
+from city_scrapers.mixins.tulsa_city import (
+    CITY_HALL_LOCATION,
+    TBD_LOCATION,
+    TulsaCityMixin,
+)
 
 # Common location used by multiple agencies
-default_location = {
-    "name": "City Hall at One Technology Center",
-    "address": "175 E 2nd St, Tulsa, OK 74103",
-}
+default_location = CITY_HALL_LOCATION
+tbd_location = TBD_LOCATION
 
-# Configuration for each spider
 spider_configs = [
     {
         "class_name": "TulokAuditCommitteeSpider",
@@ -34,9 +35,10 @@ spider_configs = [
         "agency": "Asian Affairs Commission",
         "board_id": "1102",
         "location": {
-            "name": "Check agenda for location details",
-            "address": "Check agenda for location details",
+            "name": "Room 411, City Hall at One Technology Center",
+            "address": "175 E 2nd St, Tulsa, OK 74103",
         },
+        "non_regular_location": tbd_location,
     },
     {
         "class_name": "TulokHispanicLatinxAffairsSpider",
@@ -91,7 +93,10 @@ spider_configs = [
         "name": "tulok_boa",
         "agency": "Tulsa Board of Adjustment",
         "board_id": "858",
-        "location": default_location,
+        "location": {
+            "name": "City Council Chamber, 2nd Floor, City Hall at One Technology Center",  # noqa
+            "address": "175 E 2nd St, Tulsa, OK 74103",
+        },
     },
     # Removing since this agency overlaps with tulok_citycouncil
     # {
@@ -139,10 +144,8 @@ spider_configs = [
         "name": "tulok_parks_rec",
         "agency": "Tulsa Parks and Recreation Board",
         "board_id": "877",
-        "location": {
-            "name": "Check agenda for location details",
-            "address": "Check agenda for location details",
-        },
+        "location": tbd_location,
+        "agenda_location_days": 365,
     },
     {
         "class_name": "TulokStadiumTrustSpider",
@@ -159,10 +162,7 @@ spider_configs = [
         "name": "tulok_womens",
         "agency": "Tulsa Women's Commission",
         "board_id": "874",
-        "location": {
-            "name": "Room 411, City Hall at One Technology Center",
-            "address": "175 E 2nd St, Tulsa, OK 74103",
-        },
+        "location": default_location,
     },
 ]
 
