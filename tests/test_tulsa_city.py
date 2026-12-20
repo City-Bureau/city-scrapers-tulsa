@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from datetime import datetime
 from os.path import dirname, join
 from unittest.mock import MagicMock
@@ -179,6 +180,13 @@ def test_granicus_meeting_titled_like_the_api():
     assert items[1]["status"] == TENTATIVE
 
 
+@pytest.mark.parametrize("config", tulsa_city.spider_configs, ids=lambda c: c["name"])
+def test_granicus_name_without_abbreviation_matches_agency(config):
+    spider = getattr(tulsa_city, config["class_name"])()
+    granicus_name = re.sub(r"\s*\([^)]*\)", "", config["agency"])
+    assert spider._is_agency_match(granicus_name)
+
+
 def test_in_progress_row_skipped_without_error():
     spider = TulokBoaSpider()
     assert spider._get_upcoming_meetings(upcoming_response([IN_PROGRESS_ROW])) == []
@@ -303,7 +311,7 @@ def test_blocked_run_reports_one_error():
     assert len(errors) == 1
     assert isinstance(errors[0], TulsaCitySourceError)
     assert str(errors[0]) == (
-        "tulok_boa (Tulsa Board of Adjustment): 1 failed request(s); "
+        "tulok_boa (Tulsa Board of Adjustment (BOA)): 1 failed request(s); "
         "0 meeting agendas API rows parsed (finish_reason=finished, meetings=0)"
     )
     closed.crawler.stats.inc_value.assert_called_once_with(
@@ -326,7 +334,7 @@ def test_blocked_run_reports_one_error():
 def test_each_problem_is_reported(counts, message):
     errors = reported_errors(closed_spider(**counts))
     assert [str(e) for e in errors] == [
-        f"tulok_boa (Tulsa Board of Adjustment): {message} "
+        f"tulok_boa (Tulsa Board of Adjustment (BOA)): {message} "
         "(finish_reason=finished, meetings=0)"
     ]
 

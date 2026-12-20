@@ -129,9 +129,10 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Precompute agency keywords once
+        # Precompute agency keywords once, leaving out abbreviations like "(BOA)"
+        agency = re.sub(r"\([^)]*\)", " ", self.agency)
         self.agency_keywords = (
-            set(self.agency.replace("-", " ").lower().split()) - self.STOP_WORDS
+            set(agency.replace("-", " ").lower().split()) - self.STOP_WORDS
         )
         self._failed_requests = 0
         self._api_rows_parsed = 0

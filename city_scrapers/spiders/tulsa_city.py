@@ -12,7 +12,7 @@ spider_configs = [
     {
         "class_name": "TulokAuditCommitteeSpider",
         "name": "tulok_audit_committee",
-        "agency": "Audit Committee of the City of Tulsa",
+        "agency": "Audit Committee of the City of Tulsa (AUDIT)",
         "board_id": "873",
         "location": {
             "name": "3rd Floor North Presentation Room, City Hall at One Technology Center",  # noqa
@@ -22,7 +22,7 @@ spider_configs = [
     {
         "class_name": "TulokArtsCommissionSpider",
         "name": "tulok_arts_commission",
-        "agency": "Arts Commission of City of Tulsa",
+        "agency": "Arts Commission of City of Tulsa (ARTS)",
         "board_id": "882",
         "location": {
             "name": "3rd Floor North Presentation Room, City Hall at One Technology Center",  # noqa
@@ -32,7 +32,7 @@ spider_configs = [
     {
         "class_name": "TulokAsianAffairsSpider",
         "name": "tulok_asian_affairs",
-        "agency": "Asian Affairs Commission",
+        "agency": "Asian Affairs Commission (AAC)",
         "board_id": "1102",
         "location": {
             "name": "Room 411, City Hall at One Technology Center",
@@ -64,14 +64,14 @@ spider_configs = [
     {
         "class_name": "TulokBeyondApologySpider",
         "name": "tulok_beyond_apology",
-        "agency": "Beyond Apology Commission",
+        "agency": "Beyond Apology Commission (BAC)",
         "board_id": "1103",
         "location": default_location,
     },
     {
         "class_name": "TulokPortAuthoritySpider",
         "name": "tulok_port_authority",
-        "agency": "City of Tulsa-Rogers County Port Authority",
+        "agency": "City of Tulsa-Rogers County Port Authority (COTRCPA)",
         "board_id": "860",
         "location": {
             "name": "Conference Room, Port Authority Offices",
@@ -91,7 +91,7 @@ spider_configs = [
     {
         "class_name": "TulokBoaSpider",
         "name": "tulok_boa",
-        "agency": "Tulsa Board of Adjustment",
+        "agency": "Tulsa Board of Adjustment (BOA)",
         "board_id": "858",
         "location": {
             "name": "City Council Chamber, 2nd Floor, City Hall at One Technology Center",  # noqa
@@ -123,7 +123,7 @@ spider_configs = [
     {
         "class_name": "TulokCommunityDevSpider",
         "name": "tulok_community_dev",
-        "agency": "Tulsa Community Development Committee",
+        "agency": "Tulsa Community Development Committee (HUD)",
         "board_id": "868",
         "location": {
             "name": "2nd Floor Council Chambers, City Hall at One Technology Center",
