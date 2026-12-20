@@ -97,6 +97,7 @@ spider_configs = [
             "name": "City Council Chamber, 2nd Floor, City Hall at One Technology Center",  # noqa
             "address": "175 E 2nd St, Tulsa, OK 74103",
         },
+        "is_main": True,
     },
     # Removing since this agency overlaps with tulok_citycouncil
     # {
