@@ -187,6 +187,15 @@ def test_granicus_name_without_abbreviation_matches_agency(config):
     assert spider._is_agency_match(granicus_name)
 
 
+def test_unparseable_api_date_does_not_drop_the_response():
+    spider = TulokBoaSpider()
+    rows = [api_row(1, "12/14/2026", "1:00PM"), api_row(2, "14/12/2026", "1:00PM")]
+    with freeze_time("2026-12-01"):
+        items = list(spider._parse_meetings(rows, []))
+    assert [item["start"] for item in items] == [datetime(2026, 12, 14, 13, 0)]
+    assert spider._row_errors == 1
+
+
 def test_in_progress_row_skipped_without_error():
     spider = TulokBoaSpider()
     assert spider._get_upcoming_meetings(upcoming_response([IN_PROGRESS_ROW])) == []
@@ -246,6 +255,7 @@ def test_status_and_title_by_meeting_type(meeting_type, status, title):
 
 def test_api_rows_grouped_by_board_date_and_time():
     spider = TulokHousingAuthoritySpider()
+    spider.sub_boards = None
     tha = "Housing Authority of the City of Tulsa (THA)"
     rows = [
         api_row(10, "10/08/2026", "11:30AM", board=f"{tha} - AHPS"),
@@ -266,6 +276,54 @@ def test_api_rows_grouped_by_board_date_and_time():
     assert ahps["status"] == CANCELLED
     assert [link["href"][-2:] for link in ahps["links"]] == ["14", "10"]
     assert spider._api_rows_parsed == 4
+
+
+THA = "Housing Authority of the City of Tulsa (THA)"
+THA_BOC = f"{THA} - Board of Commissioners"
+
+
+def test_board_of_commissioners_agenda_and_main_board_notice_are_one_meeting():
+    spider = TulokHousingAuthoritySpider()
+    rows = [
+        api_row(32993, "12/10/2026", "10:30AM", board=THA),
+        api_row(33077, "12/10/2026", "10:30AM", board=THA_BOC),
+        api_row(33094, "12/14/2026", "4:00PM", board=THA_BOC),
+    ]
+    meetings = spider.filter_meetings_data(api_response(rows))
+    assert [(m["Board_Name"], m["Agenda_IDs"]) for m in meetings] == [
+        (THA, [33077, 32993]),
+        (THA_BOC, [33094]),
+    ]
+    with freeze_time("2026-12-01"):
+        item = spider._parse_meeting(meetings[0])
+    assert item["title"] == THA
+    assert [link["title"] for link in item["links"]] == ["Agenda", "Attachment 1"]
+
+
+def test_only_main_board_and_listed_sub_boards_kept():
+    spider = TulokHousingAuthoritySpider()
+    rows = [
+        api_row(1, "04/13/2023", "10:30AM", board=THA_BOC),
+        api_row(
+            2,
+            "04/13/2023",
+            "11:30AM",
+            board=f"{THA} - Affordable Housing Property Solutions, Inc.",
+        ),
+        api_row(
+            3, "04/13/2023", "12:00PM", board=f"{THA} - Tulsa Housing Endeavors I, LP "
+        ),
+        api_row(4, "05/11/2023", "10:30AM", board=THA),
+        api_row(5, "05/11/2023", "9:00AM", board=f"{THA_BOC} Study Session"),
+    ]
+    meetings = spider.filter_meetings_data(api_response(rows))
+    assert sorted(m["Agenda_ID"] for m in meetings) == [1, 4, 5]
+
+
+def test_api_board_name_prefers_main_board_over_most_common():
+    rows = [api_row(i, "01/01/2026", "10:30AM", board=THA_BOC) for i in range(3)]
+    rows += [api_row(9, "02/01/2026", "10:30AM", board=THA)]
+    assert TulokHousingAuthoritySpider()._api_board_name(rows) == THA
 
 
 def test_api_response_not_json_is_flagged():

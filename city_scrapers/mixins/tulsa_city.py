@@ -192,6 +192,11 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
 
     # Optional: location for meetings whose type isn't "Regular"
     non_regular_location = None
+    # Optional: sub-boards whose rows at a main-board row's date and time are the
+    # same meeting, e.g. ["Board of Commissioners"]
+    same_meeting_sub_boards = ()
+    # Optional: the only sub-boards to keep, by the name after "<main board> - "
+    sub_boards = None
     time_notes = None
 
     # Optional - most boards use "0" for main committee
@@ -418,13 +423,20 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
     def _api_board_name(self, city_api_meetings):
         """The board's name as the city API writes it (e.g. "Board of Adjustment
         (BOA)"), so a meeting found on Granicus gets the same title, and the same
-        id, as when the API lists it later."""
+        id, as when the API lists it later. When the API also lists sub-boards
+        (e.g. "... (THA) - Board of Commissioners"), the main board's name, which
+        the others start with, is used over the most common one."""
         names = Counter(
             (m.get("Board_Name") or "").strip()
             for m in city_api_meetings
             if (m.get("Board_Name") or "").strip()
         )
-        return names.most_common(1)[0][0] if names else self.agency
+        if not names:
+            return self.agency
+        for name in sorted(names, key=len):
+            if all(other.startswith(name) for other in names):
+                return name
+        return names.most_common(1)[0][0]
 
     def filter_duplicates(self, city_api_meetings, granicus_meetings):
         """
@@ -437,7 +449,11 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
 
         city_meetings_by_date = {}
         for meeting in city_api_meetings:
-            meeting_date = self._parse_start(meeting)
+            try:
+                meeting_date = self._parse_start(meeting)
+            except ValueError:
+                self.logger.warning(f"Unparseable meeting date: {meeting}")
+                meeting_date = None
             if meeting_date is not None:
                 city_meetings_by_date[meeting_date] = meeting
 
@@ -555,7 +571,9 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
             return []
 
         self._api_rows_parsed += len(data)
+        data = self._filter_sub_boards(data)
         data = self._fix_meeting_times(data)
+        data = self._merge_same_meeting_sub_boards(data)
 
         groups = {}
         for meeting_data in data:
@@ -568,6 +586,39 @@ class TulsaCityMixin(CityScrapersSpider, metaclass=TulsaCityMixinMeta):
             meeting["Agenda_IDs"] = [m["Agenda_ID"] for m in rows if m.get("Agenda_ID")]
             meetings.append(meeting)
         return meetings
+
+    def _filter_sub_boards(self, data):
+        """Keep the main board's rows and those of the sub-boards in sub_boards,
+        when it is set (e.g. to leave out a board's subsidiary LLCs)."""
+        if self.sub_boards is None:
+            return data
+        main = self._api_board_name(data)
+        keep = {main} | {f"{main} - {sub}" for sub in self.sub_boards}
+        return [m for m in data if (m.get("Board_Name") or "").strip() in keep]
+
+    def _merge_same_meeting_sub_boards(self, data):
+        """Rows of a sub-board in same_meeting_sub_boards that share their date
+        and time with a main-board row are the same meeting (e.g. the main board
+        posts the notice and the sub-board the agenda), so they take the main
+        board's name. Sub-board rows on their own keep theirs."""
+        if not self.same_meeting_sub_boards:
+            return data
+        main = self._api_board_name(data)
+        subs = {f"{main} - {sub}" for sub in self.same_meeting_sub_boards}
+        main_slots = {
+            self._meeting_key(m)[1:]
+            for m in data
+            if (m.get("Board_Name") or "").strip() == main
+        }
+        return [
+            (
+                {**m, "Board_Name": main}
+                if (m.get("Board_Name") or "").strip() in subs
+                and self._meeting_key(m)[1:] in main_slots
+                else m
+            )
+            for m in data
+        ]
 
     def _meeting_key(self, item):
         return (

@@ -87,6 +87,11 @@ spider_configs = [
             "name": "Housing Authority Offices",
             "address": "415 East Independence, Tulsa, OK 74106",
         },
+        "sub_boards": [
+            "Board of Commissioners",
+            "Board of Commissioners Study Session",
+        ],
+        "same_meeting_sub_boards": ["Board of Commissioners"],
     },
     {
         "class_name": "TulokBoaSpider",
@@ -97,7 +102,6 @@ spider_configs = [
             "name": "City Council Chamber, 2nd Floor, City Hall at One Technology Center",  # noqa
             "address": "175 E 2nd St, Tulsa, OK 74103",
         },
-        "is_main": True,
     },
     # Removing since this agency overlaps with tulok_citycouncil
     # {
